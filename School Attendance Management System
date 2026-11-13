@@ -1,0 +1,201 @@
+import json
+import os
+from datetime import date
+
+DATA_FILE = "attendance_data.json"
+VALID_STATUSES = {"P": "Present", "A": "Absent", "L": "Late"}
+
+
+class School:
+    def __init__(self, filename=DATA_FILE):
+        self.filename = filename
+        self.students = {}     # roll_no (str) -> name
+        self.records = {}      # date (str) -> {roll_no: status}
+        self.next_roll = 1
+        self.load_data()
+
+    # ---------- Persistence ----------
+    def load_data(self):
+        if os.path.exists(self.filename):
+            with open(self.filename, "r") as f:
+                data = json.load(f)
+                self.students = data.get("students", {})
+                self.records = data.get("records", {})
+                self.next_roll = data.get("next_roll", 1)
+
+    def save_data(self):
+        data = {
+            "students": self.students,
+            "records": self.records,
+            "next_roll": self.next_roll,
+        }
+        with open(self.filename, "w") as f:
+            json.dump(data, f, indent=4)
+
+    # ---------- Student management ----------
+    def add_student(self, name):
+        roll_no = str(self.next_roll)
+        self.next_roll += 1
+        self.students[roll_no] = name
+        self.save_data()
+        return roll_no
+
+    def remove_student(self, roll_no):
+        if roll_no not in self.students:
+            raise ValueError("Student not found.")
+        del self.students[roll_no]
+        for day_records in self.records.values():
+            day_records.pop(roll_no, None)
+        self.save_data()
+
+    def list_students(self):
+        return self.students
+
+    # ---------- Attendance ----------
+    def mark_attendance(self, day, roll_no, status_code):
+        if roll_no not in self.students:
+            raise ValueError("Student not found.")
+        status_code = status_code.upper()
+        if status_code not in VALID_STATUSES:
+            raise ValueError("Status must be P (Present), A (Absent), or L (Late).")
+        self.records.setdefault(day, {})
+        self.records[day][roll_no] = status_code
+        self.save_data()
+
+    def mark_all(self, day, status_code):
+        status_code = status_code.upper()
+        if status_code not in VALID_STATUSES:
+            raise ValueError("Status must be P (Present), A (Absent), or L (Late).")
+        self.records.setdefault(day, {})
+        for roll_no in self.students:
+            self.records[day][roll_no] = status_code
+        self.save_data()
+
+    def view_day(self, day):
+        if day not in self.records:
+            return None
+        return self.records[day]
+
+    def view_student_history(self, roll_no):
+        if roll_no not in self.students:
+            raise ValueError("Student not found.")
+        history = {}
+        for day, day_records in sorted(self.records.items()):
+            if roll_no in day_records:
+                history[day] = day_records[roll_no]
+        return history
+
+    def student_summary(self, roll_no):
+        history = self.view_student_history(roll_no)
+        total = len(history)
+        present = sum(1 for s in history.values() if s == "P")
+        absent = sum(1 for s in history.values() if s == "A")
+        late = sum(1 for s in history.values() if s == "L")
+        percentage = (present + late) / total * 100 if total > 0 else 0.0
+        return {
+            "total_days": total,
+            "present": present,
+            "absent": absent,
+            "late": late,
+            "attendance_percentage": round(percentage, 2),
+        }
+
+
+# ---------------- CLI ----------------
+def main():
+    school = School()
+
+    menu = """
+===== ATTENDANCE MENU =====
+1. Add student
+2. Remove student
+3. List students
+4. Mark attendance (single student)
+5. Mark attendance (whole class)
+6. View attendance for a date
+7. View student history
+8. Student attendance summary
+9. Exit
+============================
+"""
+
+    while True:
+        print(menu)
+        choice = input("Choose an option: ").strip()
+
+        try:
+            if choice == "1":
+                name = input("Student name: ").strip()
+                roll_no = school.add_student(name)
+                print(f"Student added. Roll number: {roll_no}")
+
+            elif choice == "2":
+                roll_no = input("Roll number to remove: ").strip()
+                school.remove_student(roll_no)
+                print("Student removed.")
+
+            elif choice == "3":
+                students = school.list_students()
+                print("\n--- Student List ---")
+                if not students:
+                    print("No students yet.")
+                for roll_no, name in students.items():
+                    print(f"#{roll_no} - {name}")
+
+            elif choice == "4":
+                day = input(f"Date (YYYY-MM-DD, blank for today {date.today()}): ").strip() or str(date.today())
+                roll_no = input("Roll number: ").strip()
+                status = input("Status (P=Present, A=Absent, L=Late): ").strip()
+                school.mark_attendance(day, roll_no, status)
+                print("Attendance marked.")
+
+            elif choice == "5":
+                day = input(f"Date (YYYY-MM-DD, blank for today {date.today()}): ").strip() or str(date.today())
+                status = input("Status for everyone (P=Present, A=Absent, L=Late): ").strip()
+                school.mark_all(day, status)
+                print("Attendance marked for all students.")
+
+            elif choice == "6":
+                day = input(f"Date (YYYY-MM-DD, blank for today {date.today()}): ").strip() or str(date.today())
+                records = school.view_day(day)
+                print(f"\n--- Attendance for {day} ---")
+                if not records:
+                    print("No records for this date.")
+                else:
+                    for roll_no, status_code in records.items():
+                        name = school.students.get(roll_no, "Unknown")
+                        print(f"#{roll_no} {name}: {VALID_STATUSES[status_code]}")
+
+            elif choice == "7":
+                roll_no = input("Roll number: ").strip()
+                history = school.view_student_history(roll_no)
+                name = school.students.get(roll_no, "Unknown")
+                print(f"\n--- History for {name} (#{roll_no}) ---")
+                if not history:
+                    print("No records yet.")
+                for day, status_code in history.items():
+                    print(f"{day}: {VALID_STATUSES[status_code]}")
+
+            elif choice == "8":
+                roll_no = input("Roll number: ").strip()
+                summary = school.student_summary(roll_no)
+                name = school.students.get(roll_no, "Unknown")
+                print(f"\n--- Summary for {name} (#{roll_no}) ---")
+                for key, value in summary.items():
+                    print(f"{key}: {value}")
+
+            elif choice == "9":
+                print("Goodbye!")
+                break
+
+            else:
+                print("Invalid option. Try again.")
+
+        except ValueError as e:
+            print(f"Error: {e}")
+        except Exception as e:
+            print(f"Unexpected error: {e}")
+
+
+if __name__ == "__main__":
+    main()
