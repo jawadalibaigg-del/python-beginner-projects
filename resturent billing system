@@ -1,0 +1,133 @@
+import numpy as np
+from datetime import datetime
+
+# ===============================
+# ALAM RESTAURANT BILLING SYSTEM
+# ===============================
+
+restaurant_name = "JAWAD ALAM RESTAURANT"
+
+menu = np.array([
+    "Burger",
+    "Pizza",
+    "Fries",
+    "Biryani",
+    "Cold Drink",
+    "Tea",
+    "Coffee"
+])
+
+prices = np.array([
+    350,
+    900,
+    250,
+    500,
+    120,
+    100,
+    180
+])
+
+print("=" * 50)
+print(restaurant_name.center(50))
+print("=" * 50)
+
+bill_no = input("Enter Bill Number: ")
+customer = input("Customer Name: ").title()
+table = input("Table Number: ")
+
+now = datetime.now()
+date = now.strftime("%d-%m-%Y")
+time = now.strftime("%I:%M %p")
+
+cart_items = []
+cart_qty = []
+cart_price = []
+
+print("\n------------ MENU ------------")
+for i in range(len(menu)):
+    print(f"{menu[i]:15} Rs.{prices[i]}")
+
+while True:
+
+    item = input("\nEnter Food Name: ").title()
+
+    if item not in menu:
+        print("Item not found!")
+        continue
+
+    qty = int(input("Quantity: "))
+
+    index = np.where(menu == item)[0][0]
+
+    cart_items.append(menu[index])
+    cart_qty.append(qty)
+    cart_price.append(prices[index])
+
+    more = input("Add another item? (yes/no): ").lower()
+
+    if more != "yes":
+        break
+
+subtotal = 0
+
+receipt = ""
+receipt += "=" * 50 + "\n"
+receipt += restaurant_name.center(50) + "\n"
+receipt += "=" * 50 + "\n"
+receipt += f"Bill No : {bill_no}\n"
+receipt += f"Customer: {customer}\n"
+receipt += f"Table   : {table}\n"
+receipt += f"Date    : {date}\n"
+receipt += f"Time    : {time}\n"
+receipt += "-" * 50 + "\n"
+receipt += f"{'Item':15}{'Qty':>5}{'Total':>15}\n"
+receipt += "-" * 50 + "\n"
+
+for i in range(len(cart_items)):
+    total = cart_qty[i] * cart_price[i]
+    subtotal += total
+
+    receipt += f"{cart_items[i]:15}{cart_qty[i]:>5}{total:>15}\n"
+
+tax = subtotal * 0
+grand_total = subtotal + tax
+
+receipt += "-" * 50 + "\n"
+receipt += f"{'Subtotal':25}Rs.{subtotal}\n"
+receipt += f"{'Tax (5%)':25}Rs.{tax:.2f}\n"
+receipt += "-" * 50 + "\n"
+receipt += f"{'Grand Total':25}Rs.{grand_total:.2f}\n"
+receipt += "=" * 50 + "\n"
+receipt += "      THANK YOU! VISIT AGAIN\n"
+receipt += "=" * 50 + "\n"
+
+print("\n")
+print(receipt)
+# ==========================================
+# SAVE RECEIPT TO FILE
+# ==========================================
+
+filename = f"Receipt_{bill_no}.txt"
+
+with open(filename, "w") as file:
+    file.write(receipt)
+
+print(f"\nReceipt saved successfully as '{filename}'")
+
+# ==========================================
+# PRINT RECEIPT (Windows Only - Optional)
+# ==========================================
+
+choice = input("\nDo you want to print the receipt? (yes/no): ").lower()
+
+if choice == "yes":
+    try:
+        import os
+        os.startfile(filename, "print")
+        print("Printing receipt...")
+    except Exception:
+        print("Printer not found or printing is not supported on this computer.")
+else:
+    print("Receipt not printed.")
+
+print("\nThank you for using JAWAD ALAM RESTAURANT Billing System!")
