@@ -1,0 +1,621 @@
+"""
+Hostel Management System - ONE FILE (backend + frontend + database)
+
+Run:     press the ▶ Run button in VS Code (or: python hostel_app_single.py)
+Flask installs itself automatically on the first run.
+Open:    http://127.0.0.1:5000      Login: admin / admin123  (change it after login)
+Database: hostel.db (SQLite) is created automatically next to this file.
+"""
+import importlib.util, subprocess, sys
+
+# Auto-install required packages the first time (no manual pip needed)
+for _pkg in ("flask", "waitress"):
+    if importlib.util.find_spec(_pkg) is None:
+        print(f"Installing {_pkg} ... (first run only)")
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", _pkg])
+        except subprocess.CalledProcessError:
+            if _pkg == "flask":
+                sys.exit("Could not install Flask. Run:  python -m pip install flask")
+
+import os, secrets, sqlite3, time
+from datetime import date
+from functools import wraps
+
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+                   request, session, url_for)
+from jinja2 import DictLoader
+from werkzeug.security import check_password_hash, generate_password_hash
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.environ.get("SECRET_KEY", "change-this-secret-in-production"),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
+DB_PATH = os.path.join(app.root_path, "hostel.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff'))
+);
+CREATE TABLE IF NOT EXISTS rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_no TEXT NOT NULL UNIQUE,
+    room_type TEXT NOT NULL,
+    capacity INTEGER NOT NULL CHECK (capacity > 0),
+    rent REAL NOT NULL CHECK (rent >= 0)
+);
+CREATE TABLE IF NOT EXISTS students (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    phone TEXT, guardian TEXT, address TEXT,
+    joined TEXT NOT NULL,
+    room_id INTEGER REFERENCES rooms(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    amount REAL NOT NULL CHECK (amount > 0),
+    month TEXT NOT NULL,
+    paid_on TEXT NOT NULL
+);
+"""
+
+
+class InputError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- database
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_):
+    db = g.pop("db", None)
+    if db:
+        db.close()
+
+
+def q(sql, args=(), one=False):
+    rows = get_db().execute(sql, args).fetchall()
+    return (rows[0] if rows else None) if one else rows
+
+
+def execute(sql, args=()):
+    db = get_db()
+    db.execute(sql, args)
+    db.commit()
+
+
+def init_db():
+    with app.app_context():
+        db = get_db()
+        db.executescript(SCHEMA)
+        if not q("SELECT 1 FROM users LIMIT 1"):
+            execute("INSERT INTO users (username, password_hash, role) VALUES (?,?,'admin')",
+                    ("admin", generate_password_hash("admin123")))
+
+
+# ---------------------------------------------------------------- security
+def csrf_token():
+    if "_csrf" not in session:
+        session["_csrf"] = secrets.token_hex(16)
+    return session["_csrf"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def protect_forms():
+    if request.method == "POST":
+        sent, real = request.form.get("_csrf", ""), session.get("_csrf", "x")
+        if not secrets.compare_digest(sent, real):
+            abort(400, "Invalid or missing security token. Reload the page.")
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapper(*a, **k):
+        if "user_id" not in session:
+            return redirect(url_for("login"))
+        return view(*a, **k)
+    return wrapper
+
+
+def admin_required(view):
+    @wraps(view)
+    @login_required
+    def wrapper(*a, **k):
+        if session.get("role") != "admin":
+            abort(403)
+        return view(*a, **k)
+    return wrapper
+
+
+attempts = {}  # ip -> (failed_count, last_time)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        ip = request.remote_addr
+        n, t = attempts.get(ip, (0, 0))
+        if time.time() - t > 300:
+            n = 0
+        if n >= 5:
+            flash("Too many failed attempts. Try again in a few minutes.", "danger")
+            return render_template("login.html"), 429
+        user = q("SELECT * FROM users WHERE username=?",
+                 (request.form.get("username", "").strip(),), one=True)
+        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+            attempts.pop(ip, None)
+            session.clear()
+            session.update(user_id=user["id"], username=user["username"], role=user["role"])
+            return redirect(url_for("dashboard"))
+        attempts[ip] = (n + 1, time.time())
+        flash("Invalid username or password.", "danger")
+    return render_template("login.html")
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# ---------------------------------------------------------------- dashboard
+@app.route("/")
+@login_required
+def dashboard():
+    month = date.today().strftime("%Y-%m")
+    one = lambda sql, a=(): q(sql, a, one=True)[0]
+    beds = one("SELECT COALESCE(SUM(capacity),0) FROM rooms")
+    occupied = one("SELECT COUNT(*) FROM students WHERE room_id IS NOT NULL")
+    collected = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE month=?", (month,))
+    expected = one("SELECT COALESCE(SUM(r.rent),0) FROM students s JOIN rooms r ON r.id=s.room_id")
+    stats = dict(rooms=one("SELECT COUNT(*) FROM rooms"), beds=beds, occupied=occupied,
+                 vacant=beds - occupied, students=one("SELECT COUNT(*) FROM students"),
+                 collected=collected, pending=max(expected - collected, 0), month=month)
+    recent = q("""SELECT p.*, s.name FROM payments p JOIN students s ON s.id=p.student_id
+                  ORDER BY p.id DESC LIMIT 6""")
+    return render_template("dashboard.html", s=stats, recent=recent)
+
+
+# ---------------------------------------------------------------- rooms
+@app.route("/rooms", methods=["GET", "POST"])
+@login_required
+def rooms():
+    if request.method == "POST":
+        f = request.form
+        try:
+            no, rtype = f["room_no"].strip(), f["room_type"]
+            cap, rent = int(f["capacity"]), float(f["rent"])
+            if not no or cap < 1 or rent < 0:
+                raise InputError("Room number, capacity (>0) and rent (>=0) are required.")
+            if f.get("id"):
+                occ = q("SELECT COUNT(*) c FROM students WHERE room_id=?", (f["id"],), one=True)["c"]
+                if cap < occ:
+                    raise InputError(f"Room already has {occ} students; capacity can't be lower.")
+                execute("UPDATE rooms SET room_no=?, room_type=?, capacity=?, rent=? WHERE id=?",
+                        (no, rtype, cap, rent, f["id"]))
+            else:
+                execute("INSERT INTO rooms (room_no, room_type, capacity, rent) VALUES (?,?,?,?)",
+                        (no, rtype, cap, rent))
+            flash("Room saved.", "success")
+        except InputError as e:
+            flash(str(e), "danger")
+        except ValueError:
+            flash("Capacity must be a whole number and rent a number.", "danger")
+        except sqlite3.IntegrityError:
+            flash("That room number already exists.", "danger")
+        return redirect(url_for("rooms"))
+    edit = q("SELECT * FROM rooms WHERE id=?", (request.args["edit"],), one=True) \
+        if request.args.get("edit") else None
+    rows = q("""SELECT r.*, COUNT(s.id) occupied FROM rooms r
+                LEFT JOIN students s ON s.room_id=r.id GROUP BY r.id ORDER BY r.room_no""")
+    return render_template("rooms.html", rows=rows, edit=edit)
+
+
+@app.post("/rooms/<int:rid>/delete")
+@admin_required
+def delete_room(rid):
+    if q("SELECT 1 FROM students WHERE room_id=?", (rid,)):
+        flash("Room still has students. Move them first.", "danger")
+    else:
+        execute("DELETE FROM rooms WHERE id=?", (rid,))
+        flash("Room deleted.", "success")
+    return redirect(url_for("rooms"))
+
+
+# ---------------------------------------------------------------- students
+@app.route("/students", methods=["GET", "POST"])
+@login_required
+def students():
+    if request.method == "POST":
+        f = request.form
+        try:
+            name = f["name"].strip()
+            if not name:
+                raise InputError("Student name is required.")
+            sid = int(f["id"]) if f.get("id") else None
+            room_id = int(f["room_id"]) if f.get("room_id") else None
+            if room_id:
+                r = q("""SELECT capacity, (SELECT COUNT(*) FROM students
+                         WHERE room_id=rooms.id AND id IS NOT ?) occ
+                         FROM rooms WHERE id=?""", (sid, room_id), one=True)
+                if not r or r["occ"] >= r["capacity"]:
+                    raise InputError("That room is full.")
+            data = (name, f["phone"].strip(), f["guardian"].strip(), f["address"].strip(), room_id)
+            if sid:
+                execute("""UPDATE students SET name=?, phone=?, guardian=?, address=?, room_id=?
+                           WHERE id=?""", data + (sid,))
+            else:
+                execute("""INSERT INTO students (name, phone, guardian, address, room_id, joined)
+                           VALUES (?,?,?,?,?,?)""", data + (date.today().isoformat(),))
+            flash("Student saved.", "success")
+        except InputError as e:
+            flash(str(e), "danger")
+        except ValueError:
+            flash("Invalid input.", "danger")
+        return redirect(url_for("students"))
+    term = f"%{request.args.get('q', '').strip()}%"
+    edit = q("SELECT * FROM students WHERE id=?", (request.args["edit"],), one=True) \
+        if request.args.get("edit") else None
+    rows = q("""SELECT s.*, r.room_no FROM students s LEFT JOIN rooms r ON r.id=s.room_id
+                WHERE s.name LIKE ? OR s.phone LIKE ? OR r.room_no LIKE ? ORDER BY s.name""",
+             (term, term, term))
+    room_list = q("""SELECT r.id, r.room_no, r.capacity, COUNT(s.id) occ FROM rooms r
+                     LEFT JOIN students s ON s.room_id=r.id GROUP BY r.id ORDER BY r.room_no""")
+    return render_template("students.html", rows=rows, edit=edit, room_list=room_list,
+                           search=request.args.get("q", ""))
+
+
+@app.post("/students/<int:sid>/delete")
+@admin_required
+def delete_student(sid):
+    execute("DELETE FROM students WHERE id=?", (sid,))
+    flash("Student and their payments deleted.", "success")
+    return redirect(url_for("students"))
+
+
+# ---------------------------------------------------------------- payments
+@app.route("/payments", methods=["GET", "POST"])
+@login_required
+def payments():
+    if request.method == "POST":
+        f = request.form
+        try:
+            sid, amount = int(f["student_id"]), float(f["amount"])
+            year, mon = f["month"].split("-")
+            if amount <= 0 or len(year) != 4 or not 1 <= int(mon) <= 12:
+                raise ValueError
+            if f.get("id"):
+                execute("UPDATE payments SET student_id=?, amount=?, month=? WHERE id=?",
+                        (sid, amount, f["month"], f["id"]))
+            else:
+                execute("INSERT INTO payments (student_id, amount, month, paid_on) VALUES (?,?,?,?)",
+                        (sid, amount, f["month"], date.today().isoformat()))
+            flash("Payment saved.", "success")
+        except (ValueError, KeyError):
+            flash("Select a student, enter an amount > 0 and a month like 2026-09.", "danger")
+        return redirect(url_for("payments"))
+    month = request.args.get("month", "").strip()
+    edit = q("SELECT * FROM payments WHERE id=?", (request.args["edit"],), one=True) \
+        if request.args.get("edit") else None
+    rows = q("""SELECT p.*, s.name FROM payments p JOIN students s ON s.id=p.student_id
+                WHERE (?='' OR p.month=?) ORDER BY p.paid_on DESC, p.id DESC""", (month, month))
+    total = sum(r["amount"] for r in rows)
+    people = q("SELECT id, name FROM students ORDER BY name")
+    return render_template("payments.html", rows=rows, edit=edit, people=people,
+                           month=month, total=total, this_month=date.today().strftime("%Y-%m"))
+
+
+@app.post("/payments/<int:pid>/delete")
+@admin_required
+def delete_payment(pid):
+    execute("DELETE FROM payments WHERE id=?", (pid,))
+    flash("Payment deleted.", "success")
+    return redirect(url_for("payments"))
+
+
+# ---------------------------------------------------------------- account / users
+@app.get("/account")
+@login_required
+def account():
+    users = q("SELECT id, username, role FROM users ORDER BY username") \
+        if session["role"] == "admin" else []
+    return render_template("account.html", users=users)
+
+
+@app.post("/account/password")
+@login_required
+def change_password():
+    f = request.form
+    user = q("SELECT * FROM users WHERE id=?", (session["user_id"],), one=True)
+    if not check_password_hash(user["password_hash"], f["current"]):
+        flash("Current password is wrong.", "danger")
+    elif len(f["new"]) < 8 or f["new"] != f["confirm"]:
+        flash("New password must be 8+ characters and match the confirmation.", "danger")
+    else:
+        execute("UPDATE users SET password_hash=? WHERE id=?",
+                (generate_password_hash(f["new"]), user["id"]))
+        flash("Password changed.", "success")
+    return redirect(url_for("account"))
+
+
+@app.post("/account/users")
+@admin_required
+def add_user():
+    f = request.form
+    username, role = f["username"].strip(), f["role"]
+    if not username or len(f["password"]) < 8 or role not in ("admin", "staff"):
+        flash("Username required and password must be 8+ characters.", "danger")
+    else:
+        try:
+            execute("INSERT INTO users (username, password_hash, role) VALUES (?,?,?)",
+                    (username, generate_password_hash(f["password"]), role))
+            flash("User created.", "success")
+        except sqlite3.IntegrityError:
+            flash("Username already taken.", "danger")
+    return redirect(url_for("account"))
+
+
+@app.post("/account/users/<int:uid>/delete")
+@admin_required
+def delete_user(uid):
+    if uid == session["user_id"]:
+        flash("You can't delete your own account.", "danger")
+    else:
+        execute("DELETE FROM users WHERE id=?", (uid,))
+        flash("User deleted.", "success")
+    return redirect(url_for("account"))
+
+
+# ====================================================================
+# FRONTEND: HTML templates (Jinja2) and CSS, embedded in this file
+# ====================================================================
+TEMPLATES = {}
+
+TEMPLATES["macros.html"] = r'''{% macro delete(url) %}
+{% if session.role == 'admin' %}
+<form method="post" action="{{ url }}" class="inline" onsubmit="return confirm('Delete this record?')">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <button class="btn danger sm">Delete</button>
+</form>
+{% endif %}
+{% endmacro %}
+'''
+
+TEMPLATES["base.html"] = r'''<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Hostel{% endblock %} · Hostel Manager</title>
+  <link rel="stylesheet" href="{{ url_for('css') }}">
+</head>
+<body>
+{% if session.user_id %}
+<aside class="side">
+  <h2>🏠 Hostel<span>Manager</span></h2>
+  <nav>
+    {% for ep, label in [('dashboard','Dashboard'),('rooms','Rooms'),('students','Students'),('payments','Payments'),('account','Account')] %}
+    <a href="{{ url_for(ep) }}" class="{{ 'on' if request.endpoint == ep }}">{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <form method="post" action="{{ url_for('logout') }}" class="who">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <small>{{ session.username }} ({{ session.role }})</small>
+    <button class="btn sm">Log out</button>
+  </form>
+</aside>
+{% endif %}
+<main class="{{ 'with-side' if session.user_id }}">
+  {% for cat, msg in get_flashed_messages(with_categories=true) %}
+  <div class="flash {{ cat }}">{{ msg }}</div>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>
+'''
+
+TEMPLATES["login.html"] = r'''{% extends "base.html" %}
+{% block title %}Login{% endblock %}
+{% block content %}
+<div class="login card">
+  <h2>🏠 Hostel Manager</h2>
+  <p class="muted">Sign in to continue</p>
+  <form method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>Username<input name="username" required autofocus></label>
+    <label>Password<input type="password" name="password" required></label>
+    <button class="btn primary block">Sign in</button>
+  </form>
+</div>
+{% endblock %}
+'''
+
+TEMPLATES["dashboard.html"] = r'''{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="stats">
+  <div class="stat"><b>{{ s.rooms }}</b>Rooms</div>
+  <div class="stat"><b>{{ s.occupied }} / {{ s.beds }}</b>Beds occupied</div>
+  <div class="stat"><b>{{ s.vacant }}</b>Vacant beds</div>
+  <div class="stat"><b>{{ s.students }}</b>Students</div>
+  <div class="stat ok"><b>{{ '{:,.0f}'.format(s.collected) }}</b>Collected ({{ s.month }})</div>
+  <div class="stat warn"><b>{{ '{:,.0f}'.format(s.pending) }}</b>Pending ({{ s.month }})</div>
+</div>
+<div class="card"><h3>Recent payments</h3>
+<table><tr><th>Student</th><th>Amount</th><th>Month</th><th>Paid on</th></tr>
+{% for p in recent %}<tr><td>{{ p.name }}</td><td>{{ '{:,.2f}'.format(p.amount) }}</td><td>{{ p.month }}</td><td>{{ p.paid_on }}</td></tr>
+{% else %}<tr><td colspan="4" class="muted">No payments yet.</td></tr>{% endfor %}</table></div>
+{% endblock %}
+'''
+
+TEMPLATES["rooms.html"] = r'''{% extends "base.html" %}{% from "macros.html" import delete with context %}
+{% block title %}Rooms{% endblock %}
+{% block content %}
+<h1>Rooms</h1>
+<div class="card"><h3>{{ 'Edit' if edit else 'Add' }} room</h3>
+<form method="post" class="grid">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  {% if edit %}<input type="hidden" name="id" value="{{ edit.id }}">{% endif %}
+  <label>Room No<input name="room_no" required value="{{ edit.room_no if edit }}"></label>
+  <label>Type<select name="room_type">{% for t in ['Single','Double','Triple','Dormitory'] %}<option {{ 'selected' if edit and edit.room_type == t }}>{{ t }}</option>{% endfor %}</select></label>
+  <label>Capacity<input type="number" min="1" name="capacity" required value="{{ edit.capacity if edit }}"></label>
+  <label>Rent / month<input type="number" min="0" step="0.01" name="rent" required value="{{ edit.rent if edit }}"></label>
+  <div class="actions"><button class="btn primary">Save</button>{% if edit %}<a class="btn" href="{{ url_for('rooms') }}">Cancel</a>{% endif %}</div>
+</form></div>
+<div class="card"><table>
+<tr><th>Room</th><th>Type</th><th>Occupied</th><th>Rent</th><th></th></tr>
+{% for r in rows %}<tr><td>{{ r.room_no }}</td><td>{{ r.room_type }}</td>
+<td><span class="badge {{ 'full' if r.occupied >= r.capacity }}">{{ r.occupied }} / {{ r.capacity }}</span></td>
+<td>{{ '{:,.2f}'.format(r.rent) }}</td>
+<td class="row-actions"><a class="btn sm" href="{{ url_for('rooms', edit=r.id) }}">Edit</a>{{ delete(url_for('delete_room', rid=r.id)) }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">No rooms yet.</td></tr>{% endfor %}</table></div>
+{% endblock %}
+'''
+
+TEMPLATES["students.html"] = r'''{% extends "base.html" %}{% from "macros.html" import delete with context %}
+{% block title %}Students{% endblock %}
+{% block content %}
+<h1>Students</h1>
+<div class="card"><h3>{{ 'Edit' if edit else 'Add' }} student</h3>
+<form method="post" class="grid">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  {% if edit %}<input type="hidden" name="id" value="{{ edit.id }}">{% endif %}
+  <label>Name<input name="name" required value="{{ edit.name if edit }}"></label>
+  <label>Phone<input name="phone" value="{{ edit.phone if edit }}"></label>
+  <label>Guardian<input name="guardian" value="{{ edit.guardian if edit }}"></label>
+  <label>Address<input name="address" value="{{ edit.address if edit }}"></label>
+  <label>Room<select name="room_id"><option value="">(No room)</option>
+    {% for r in room_list %}<option value="{{ r.id }}" {{ 'selected' if edit and edit.room_id == r.id }}>{{ r.room_no }} ({{ r.occ }}/{{ r.capacity }})</option>{% endfor %}</select></label>
+  <div class="actions"><button class="btn primary">Save</button>{% if edit %}<a class="btn" href="{{ url_for('students') }}">Cancel</a>{% endif %}</div>
+</form></div>
+<div class="card">
+<form method="get" class="search"><input name="q" placeholder="Search name, phone or room" value="{{ search }}"><button class="btn">Search</button></form>
+<table><tr><th>Name</th><th>Phone</th><th>Guardian</th><th>Room</th><th>Joined</th><th></th></tr>
+{% for s in rows %}<tr><td>{{ s.name }}</td><td>{{ s.phone }}</td><td>{{ s.guardian }}</td><td>{{ s.room_no or '-' }}</td><td>{{ s.joined }}</td>
+<td class="row-actions"><a class="btn sm" href="{{ url_for('students', edit=s.id) }}">Edit</a>{{ delete(url_for('delete_student', sid=s.id)) }}</td></tr>
+{% else %}<tr><td colspan="6" class="muted">No students found.</td></tr>{% endfor %}</table></div>
+{% endblock %}
+'''
+
+TEMPLATES["payments.html"] = r'''{% extends "base.html" %}{% from "macros.html" import delete with context %}
+{% block title %}Payments{% endblock %}
+{% block content %}
+<h1>Payments</h1>
+<div class="card"><h3>{{ 'Edit' if edit else 'Record' }} payment</h3>
+<form method="post" class="grid">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  {% if edit %}<input type="hidden" name="id" value="{{ edit.id }}">{% endif %}
+  <label>Student<select name="student_id" required><option value="">Select…</option>
+    {% for p in people %}<option value="{{ p.id }}" {{ 'selected' if edit and edit.student_id == p.id }}>{{ p.name }}</option>{% endfor %}</select></label>
+  <label>Amount<input type="number" min="0.01" step="0.01" name="amount" required value="{{ edit.amount if edit }}"></label>
+  <label>Month (YYYY-MM)<input name="month" required pattern="\d{4}-\d{2}" value="{{ edit.month if edit else this_month }}"></label>
+  <div class="actions"><button class="btn primary">Save</button>{% if edit %}<a class="btn" href="{{ url_for('payments') }}">Cancel</a>{% endif %}</div>
+</form></div>
+<div class="card">
+<form method="get" class="search"><input name="month" placeholder="Filter by month, e.g. {{ this_month }}" value="{{ month }}"><button class="btn">Filter</button></form>
+<table><tr><th>Student</th><th>Amount</th><th>Month</th><th>Paid on</th><th></th></tr>
+{% for p in rows %}<tr><td>{{ p.name }}</td><td>{{ '{:,.2f}'.format(p.amount) }}</td><td>{{ p.month }}</td><td>{{ p.paid_on }}</td>
+<td class="row-actions"><a class="btn sm" href="{{ url_for('payments', edit=p.id) }}">Edit</a>{{ delete(url_for('delete_payment', pid=p.id)) }}</td></tr>
+{% else %}<tr><td colspan="5" class="muted">No payments found.</td></tr>{% endfor %}
+<tr class="total"><td>Total</td><td colspan="4">{{ '{:,.2f}'.format(total) }}</td></tr></table></div>
+{% endblock %}
+'''
+
+TEMPLATES["account.html"] = r'''{% extends "base.html" %}{% from "macros.html" import delete with context %}
+{% block title %}Account{% endblock %}
+{% block content %}
+<h1>Account</h1>
+<div class="card"><h3>Change password</h3>
+<form method="post" action="{{ url_for('change_password') }}" class="grid">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <label>Current<input type="password" name="current" required></label>
+  <label>New (8+ chars)<input type="password" name="new" minlength="8" required></label>
+  <label>Confirm<input type="password" name="confirm" required></label>
+  <div class="actions"><button class="btn primary">Update</button></div>
+</form></div>
+{% if session.role == 'admin' %}
+<div class="card"><h3>Users</h3>
+<form method="post" action="{{ url_for('add_user') }}" class="grid">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <label>Username<input name="username" required></label>
+  <label>Password (8+ chars)<input type="password" name="password" minlength="8" required></label>
+  <label>Role<select name="role"><option>staff</option><option>admin</option></select></label>
+  <div class="actions"><button class="btn primary">Add user</button></div>
+</form>
+<table><tr><th>Username</th><th>Role</th><th></th></tr>
+{% for u in users %}<tr><td>{{ u.username }}</td><td>{{ u.role }}</td><td class="row-actions">{{ delete(url_for('delete_user', uid=u.id)) }}</td></tr>{% endfor %}</table></div>
+{% endif %}
+{% endblock %}
+'''
+
+CSS = r''':root{--bg:#f4f6fa;--card:#fff;--ink:#1c2333;--muted:#6b7385;--line:#e3e7ef;--brand:#3b5bdb;--danger:#e03131;--ok:#2f9e44;--warn:#e8890c}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+.side{position:fixed;inset:0 auto 0 0;width:220px;background:#151b2e;color:#fff;padding:20px 14px;display:flex;flex-direction:column}
+.side h2{margin:0 8px 24px;font-size:1.15rem}.side h2 span{color:#8fa3ff;margin-left:4px}
+.side nav{display:flex;flex-direction:column;gap:4px;flex:1}
+.side nav a{color:#c3cadb;text-decoration:none;padding:10px 12px;border-radius:8px}
+.side nav a:hover{background:#222a45}.side nav a.on{background:var(--brand);color:#fff}
+.who{display:flex;justify-content:space-between;align-items:center;gap:8px;color:#c3cadb}
+main{padding:28px;max-width:1100px}main.with-side{margin-left:220px}
+h1{margin:0 0 18px;font-size:1.5rem}h3{margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:end}
+label{display:flex;flex-direction:column;gap:5px;font-size:.85rem;color:var(--muted)}
+input,select{padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;color:var(--ink);background:#fff}
+input:focus,select:focus{outline:2px solid #c5d0ff;border-color:var(--brand)}
+.btn{display:inline-block;padding:9px 16px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);cursor:pointer;text-decoration:none;font:inherit}
+.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}.btn.danger{color:var(--danger);border-color:#f3c4c4}
+.btn.sm{padding:5px 10px;font-size:.82rem}.btn.block{width:100%;margin-top:6px}.actions{display:flex;gap:8px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);font-size:.92rem}
+th{color:var(--muted);font-weight:600;font-size:.8rem;text-transform:uppercase}.total td{font-weight:700;border:0}
+.row-actions{display:flex;gap:6px;justify-content:flex-end}.inline{display:inline}.muted{color:var(--muted)}
+.search{display:flex;gap:8px;margin-bottom:12px}.search input{flex:1;max-width:340px}
+.badge{background:#e7f5ec;color:var(--ok);padding:3px 9px;border-radius:99px;font-size:.8rem}.badge.full{background:#fdeaea;color:var(--danger)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:18px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;color:var(--muted);font-size:.85rem}
+.stat b{display:block;font-size:1.6rem;color:var(--ink);margin-bottom:4px}.stat.ok b{color:var(--ok)}.stat.warn b{color:var(--warn)}
+.flash{padding:11px 14px;border-radius:8px;margin-bottom:14px}.flash.success{background:#e7f5ec;color:#1e6b34}.flash.danger{background:#fdeaea;color:#a12525}
+.login{max-width:380px;margin:12vh auto}.login form{display:flex;flex-direction:column;gap:14px}
+@media(max-width:800px){.side{position:static;width:auto;flex-direction:row;flex-wrap:wrap}.side nav{flex-direction:row;flex-wrap:wrap}main.with-side{margin-left:0}}
+'''
+
+
+app.jinja_loader = DictLoader(TEMPLATES)
+
+
+@app.route("/style.css")
+def css():
+    return Response(CSS, mimetype="text/css")
+
+
+init_db()
+
+if __name__ == "__main__":
+    import threading, webbrowser
+    URL = "http://127.0.0.1:5000"
+    threading.Timer(1.5, lambda: webbrowser.open(URL)).start()
+    print(f"\nHostel Manager is running at {URL}")
+    print("Login: admin / admin123   |   Press Ctrl+C to stop.\n")
+    try:
+        from waitress import serve
+        serve(app, host="127.0.0.1", port=5000)
+    except ImportError:
+        app.run(port=5000)
